@@ -1,0 +1,27 @@
+﻿ignore_index: 255
+
+classes:
+  0:
+    name: background_other
+    category: non_vegetation
+    description: No-data margins, shadows, or unmapped clutter
+  1:
+    name: tree_canopy
+    category: vegetation
+    description: Trees, woodland, orchards, tall woody cover
+  2:
+    name: shrub_scrub
+    category: vegetation
+    description: Shrubs, bushes, hedgerows, scrubland, regrowth
+  3:
+    name: grass_herbaceous
+    category: vegetation
+    description: Grass, meadows, pastures, low herbaceous cover
+  4:
+    name: bare_soil_impervious
+    category: non_vegetation
+    description: Bare ground, rock/sand, roads, paved surfaces, buildings
+  5:
+    name: water
+    category: non_vegetation
+    description: Rivers, ponds, reservoirs, standing water
