@@ -1,5 +1,16 @@
 ﻿ignore_index: 255
 
+source_to_target:
+  0: 255  # unlabeled background -> ignore in loss
+  1: 3    # grass -> grass_herbaceous
+  2: 3    # herb -> grass_herbaceous
+  3: 4    # litter -> bare_soil_impervious
+  4: 4    # soil -> bare_soil_impervious
+  5: 4    # stone -> bare_soil_impervious
+  6: 3    # straw -> grass_herbaceous
+  7: 2    # wood -> shrub_scrub
+  8: 4    # woodchip -> bare_soil_impervious
+
 classes:
   0:
     name: background_other
@@ -12,15 +23,15 @@ classes:
   2:
     name: shrub_scrub
     category: vegetation
-    description: Shrubs, bushes, hedgerows, scrubland, regrowth
+    description: Shrubs, bushes, hedgerows, woody cover
   3:
     name: grass_herbaceous
     category: vegetation
-    description: Grass, meadows, pastures, low herbaceous cover
+    description: Grass, herbs, meadows, pastures, low herbaceous cover
   4:
     name: bare_soil_impervious
     category: non_vegetation
-    description: Bare ground, rock/sand, roads, paved surfaces, buildings
+    description: Bare soil, stone, mulch/woodchip, litter, paved surfaces
   5:
     name: water
     category: non_vegetation
