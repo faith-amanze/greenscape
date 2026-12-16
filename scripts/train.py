@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import sys
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -17,37 +18,96 @@ from greenscape.model import build_segmentation_model
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train U-Net on paired RGB + _Labelled GeoTIFFs.")
-    p.add_argument("--rgb", nargs="+", required=True, help="One or more RGB GeoTIFF paths.")
-    p.add_argument("--labels", nargs="+", required=True, help="Matching _Labelled GeoTIFF paths.")
+    p = argparse.ArgumentParser(description="Train U-Net with validation loss and per-class IoU.")
+    p.add_argument("--rgb", nargs="+", required=True, help="Training RGB GeoTIFF paths.")
+    p.add_argument("--labels", nargs="+", required=True, help="Matching training _Labelled GeoTIFF paths.")
+    p.add_argument("--val-rgb", nargs="*", default=[], help="Optional validation RGB GeoTIFF paths.")
+    p.add_argument("--val-labels", nargs="*", default=[], help="Optional validation _Labelled GeoTIFF paths.")
     p.add_argument("--taxonomy", default="configs/taxonomy.yaml", help="Path to taxonomy YAML.")
     p.add_argument("--encoder", default="resnet34", help="SMP encoder name.")
     p.add_argument("--weights", default="imagenet", help="Pretrained encoder weights or 'none'.")
     p.add_argument("--patch-size", type=int, default=512, help="Patch height/width.")
     p.add_argument("--samples-per-pair", type=int, default=32, help="Positive patches per RGB/label pair.")
-    p.add_argument("--batch-size", type=int, default=2, help="Training batch size.")
-    p.add_argument("--epochs", type=int, default=3, help="Number of training epochs.")
-    p.add_argument("--lr", type=float, default=1e-3, help="Learning rate.")
+    p.add_argument("--batch-size", type=int, default=2, help="Batch size.")
+    p.add_argument("--epochs", type=int, default=5, help="Number of training epochs.")
+    p.add_argument("--lr", type=float, default=5e-4, help="Learning rate.")
     p.add_argument("--num-classes", type=int, default=6, help="Number of target classes.")
     p.add_argument("--save-dir", default="outputs/checkpoints", help="Checkpoint output directory.")
+    p.add_argument("--save-every-epoch", action="store_true", help="Also save unet_epochN.pt each epoch.")
+    p.add_argument("--seed", type=int, default=42, help="Random seed.")
     return p.parse_args()
+
+
+def compute_iou_stats(
+    pred: np.ndarray,
+    target: np.ndarray,
+    num_classes: int,
+    ignore_index: int = 255,
+    inter: np.ndarray | None = None,
+    union: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if inter is None:
+        inter = np.zeros(num_classes, dtype=np.float64)
+    if union is None:
+        union = np.zeros(num_classes, dtype=np.float64)
+
+    valid = target != ignore_index
+    p = pred[valid]
+    t = target[valid]
+    for c in range(num_classes):
+        p_c = p == c
+        t_c = t == c
+        inter[c] += np.logical_and(p_c, t_c).sum()
+        union[c] += np.logical_or(p_c, t_c).sum()
+    return inter, union
+
+
+def summarize_iou(inter: np.ndarray, union: np.ndarray) -> tuple[list[float], float]:
+    ious: list[float] = []
+    present_ious: list[float] = []
+    for c in range(len(inter)):
+        if union[c] > 0:
+            val = float(inter[c] / union[c])
+            ious.append(val)
+            present_ious.append(val)
+        else:
+            ious.append(float("nan"))
+    miou = float(np.mean(present_ious)) if present_ious else 0.0
+    return ious, miou
 
 
 def main() -> None:
     args = parse_args()
     if len(args.rgb) != len(args.labels):
         raise ValueError("--rgb and --labels must have the same number of files.")
+    if len(args.val_rgb) != len(args.val_labels):
+        raise ValueError("--val-rgb and --val-labels must have the same number of files.")
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    pairs = list(zip(args.rgb, args.labels))
-    dataset = PositivePatchOrthomosaicDataset(
-        pairs=pairs,
+    train_dataset = PositivePatchOrthomosaicDataset(
+        pairs=list(zip(args.rgb, args.labels)),
         taxonomy_path=args.taxonomy,
         patch_size=args.patch_size,
         samples_per_pair=args.samples_per_pair,
         augment=True,
+        seed=args.seed,
     )
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+
+    val_loader = None
+    if args.val_rgb:
+        val_dataset = PositivePatchOrthomosaicDataset(
+            pairs=list(zip(args.val_rgb, args.val_labels)),
+            taxonomy_path=args.taxonomy,
+            patch_size=args.patch_size,
+            samples_per_pair=max(8, args.samples_per_pair // 2),
+            augment=False,
+            seed=args.seed + 100,
+        )
+        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     encoder_weights = None if str(args.weights).lower() == "none" else args.weights
     model = build_segmentation_model(
@@ -63,13 +123,18 @@ def main() -> None:
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
+    best_metric = float("-inf")
+    best_loss = float("inf")
 
-    print(f"Device: {device} | Patches: {len(dataset)} | Epochs: {args.epochs}")
+    print(f"Device: {device} | Train patches: {len(train_dataset)} | Epochs: {args.epochs}")
     for epoch in range(1, args.epochs + 1):
         model.train()
-        running_loss = 0.0
-        steps = 0
-        for x, y in loader:
+        train_loss = 0.0
+        train_steps = 0
+        train_inter = np.zeros(args.num_classes, dtype=np.float64)
+        train_union = np.zeros(args.num_classes, dtype=np.float64)
+
+        for x, y in train_loader:
             x = x.to(device)
             y = y.to(device)
             optimizer.zero_grad()
@@ -77,13 +142,72 @@ def main() -> None:
             loss = criterion(logits, y)
             loss.backward()
             optimizer.step()
-            running_loss += float(loss.item())
-            steps += 1
 
-        avg_loss = running_loss / max(steps, 1)
-        ckpt_path = save_dir / f"unet_epoch{epoch}.pt"
-        torch.save({"epoch": epoch, "model_state_dict": model.state_dict(), "loss": avg_loss}, ckpt_path)
-        print(f"Epoch {epoch}/{args.epochs} - loss: {avg_loss:.4f} - saved: {ckpt_path}")
+            train_loss += float(loss.item())
+            train_steps += 1
+            preds = logits.argmax(dim=1).detach().cpu().numpy()
+            compute_iou_stats(preds, y.detach().cpu().numpy(), args.num_classes, 255, train_inter, train_union)
+
+        avg_train_loss = train_loss / max(train_steps, 1)
+        train_ious, train_miou = summarize_iou(train_inter, train_union)
+        train_iou_str = ", ".join(f"c{i}:{v:.3f}" for i, v in enumerate(train_ious) if not np.isnan(v))
+
+        msg = (
+            f"Epoch {epoch}/{args.epochs} - train_loss: {avg_train_loss:.4f} "
+            f"- train_mIoU: {train_miou:.4f} [{train_iou_str}]"
+        )
+
+        score_for_best = -avg_train_loss
+        val_miou = None
+        avg_val_loss = None
+        if val_loader is not None:
+            model.eval()
+            val_loss = 0.0
+            val_steps = 0
+            val_inter = np.zeros(args.num_classes, dtype=np.float64)
+            val_union = np.zeros(args.num_classes, dtype=np.float64)
+            with torch.no_grad():
+                for x, y in val_loader:
+                    x = x.to(device)
+                    y = y.to(device)
+                    logits = model(x)
+                    loss = criterion(logits, y)
+                    val_loss += float(loss.item())
+                    val_steps += 1
+                    preds = logits.argmax(dim=1).cpu().numpy()
+                    compute_iou_stats(preds, y.cpu().numpy(), args.num_classes, 255, val_inter, val_union)
+
+            avg_val_loss = val_loss / max(val_steps, 1)
+            val_ious, val_miou = summarize_iou(val_inter, val_union)
+            val_iou_str = ", ".join(f"c{i}:{v:.3f}" for i, v in enumerate(val_ious) if not np.isnan(v))
+            msg += f" - val_loss: {avg_val_loss:.4f} - val_mIoU: {val_miou:.4f} [{val_iou_str}]"
+            score_for_best = val_miou
+
+        print(msg)
+
+        if args.save_every_epoch:
+            epoch_ckpt = save_dir / f"unet_epoch{epoch}.pt"
+            torch.save(
+                {"epoch": epoch, "model_state_dict": model.state_dict(), "train_loss": avg_train_loss},
+                epoch_ckpt,
+            )
+
+        improved = (score_for_best > best_metric) if val_loader is not None else (avg_train_loss < best_loss)
+        if improved:
+            best_metric = score_for_best
+            best_loss = avg_train_loss
+            best_ckpt = save_dir / "best_unet.pt"
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state_dict": model.state_dict(),
+                    "train_loss": avg_train_loss,
+                    "train_miou": train_miou,
+                    "val_loss": avg_val_loss,
+                    "val_miou": val_miou,
+                },
+                best_ckpt,
+            )
 
 
 if __name__ == "__main__":
