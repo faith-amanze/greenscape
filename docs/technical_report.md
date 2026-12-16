@@ -3,7 +3,7 @@
 ## Pipeline & Architecture
 
 - Vegetation-focused LULC semantic segmentation pipeline converting RGB GeoTIFF orthomosaics into vector polygons (.geojson / .gpkg) while preserving CRS and spatial transforms.
-- Source-to-target label remapping in configs/taxonomy.yaml maps source classes into target classes 0..5 with ignore_index 255.
+- Source-to-target label remapping in configs/taxonomy.yaml maps raw values into target classes 0..5 with ignore_index 255.
 
 ## Data & Spatial Splits
 
