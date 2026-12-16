@@ -6,6 +6,7 @@ import sys
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--taxonomy", default="configs/taxonomy.yaml", help="Path to taxonomy YAML.")
     p.add_argument("--encoder", default="resnet34", help="SMP encoder name.")
     p.add_argument("--weights", default="imagenet", help="Pretrained encoder weights or 'none'.")
+    p.add_argument("--loss", choices=["ce", "ce_dice"], default="ce", help="Loss function ('ce' or 'ce_dice').")
     p.add_argument("--patch-size", type=int, default=512, help="Patch height/width.")
     p.add_argument("--samples-per-pair", type=int, default=32, help="Positive patches per RGB/label pair.")
     p.add_argument("--batch-size", type=int, default=2, help="Batch size.")
@@ -36,6 +38,39 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--save-every-epoch", action="store_true", help="Also save unet_epochN.pt each epoch.")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     return p.parse_args()
+
+
+def compute_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    ce_criterion: nn.Module,
+    loss_type: str,
+    num_classes: int,
+    ignore_index: int = 255,
+    smooth: float = 1.0,
+) -> torch.Tensor:
+    ce = ce_criterion(logits, target)
+    if loss_type == "ce":
+        return ce
+
+    valid = target != ignore_index
+    if not torch.any(valid):
+        return ce
+
+    probs = F.softmax(logits, dim=1)
+    safe_target = torch.where(valid, target, torch.zeros_like(target))
+    one_hot = F.one_hot(safe_target, num_classes=num_classes).permute(0, 3, 1, 2).float()
+    valid_mask = valid.unsqueeze(1).float()
+
+    probs_valid = probs * valid_mask
+    target_valid = one_hot * valid_mask
+
+    dims = (0, 2, 3)
+    inter = torch.sum(probs_valid * target_valid, dim=dims)
+    denom = torch.sum(probs_valid + target_valid, dim=dims)
+    dice_per_class = (2.0 * inter + smooth) / (denom + smooth)
+    dice_loss = 1.0 - dice_per_class.mean()
+    return 0.5 * ce + 0.5 * dice_loss
 
 
 def compute_iou_stats(
@@ -126,7 +161,7 @@ def main() -> None:
     best_metric = float("-inf")
     best_loss = float("inf")
 
-    print(f"Device: {device} | Train patches: {len(train_dataset)} | Epochs: {args.epochs}")
+    print(f"Device: {device} | Train patches: {len(train_dataset)} | Epochs: {args.epochs} | Loss: {args.loss}")
     for epoch in range(1, args.epochs + 1):
         model.train()
         train_loss = 0.0
@@ -139,7 +174,7 @@ def main() -> None:
             y = y.to(device)
             optimizer.zero_grad()
             logits = model(x)
-            loss = criterion(logits, y)
+            loss = compute_loss(logits, y, criterion, args.loss, args.num_classes, ignore_index=255)
             loss.backward()
             optimizer.step()
 
@@ -171,7 +206,7 @@ def main() -> None:
                     x = x.to(device)
                     y = y.to(device)
                     logits = model(x)
-                    loss = criterion(logits, y)
+                    loss = compute_loss(logits, y, criterion, args.loss, args.num_classes, ignore_index=255)
                     val_loss += float(loss.item())
                     val_steps += 1
                     preds = logits.argmax(dim=1).cpu().numpy()
