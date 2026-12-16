@@ -24,8 +24,11 @@ def build_segmentation_model(
         if not ckpt_file.exists():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_file}")
         state = torch.load(ckpt_file, map_location="cpu")
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
+        if isinstance(state, dict):
+            if "model_state_dict" in state:
+                state = state["model_state_dict"]
+            elif "state_dict" in state:
+                state = state["state_dict"]
         model.load_state_dict(state)
 
     if device is not None:
