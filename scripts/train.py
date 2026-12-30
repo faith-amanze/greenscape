@@ -110,6 +110,53 @@ def summarize_iou(inter: np.ndarray, union: np.ndarray) -> tuple[list[float], fl
     miou = float(np.mean(present_ious)) if present_ious else 0.0
     return ious, miou
 
+def compute_dice_stats(
+    pred: np.ndarray,
+    target: np.ndarray,
+    num_classes: int,
+    ignore_index: int = 255,
+    inter: np.ndarray | None = None,
+    pred_sum: np.ndarray | None = None,
+    target_sum: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if inter is None:
+        inter = np.zeros(num_classes, dtype=np.float64)
+    if pred_sum is None:
+        pred_sum = np.zeros(num_classes, dtype=np.float64)
+    if target_sum is None:
+        target_sum = np.zeros(num_classes, dtype=np.float64)
+
+    valid = target != ignore_index
+    pr = pred[valid]
+    tg = target[valid]
+    for c in range(num_classes):
+        p_c = pr == c
+        t_c = tg == c
+        inter[c] += np.logical_and(p_c, t_c).sum()
+        pred_sum[c] += p_c.sum()
+        target_sum[c] += t_c.sum()
+    return inter, pred_sum, target_sum
+
+
+def summarize_dice(
+    inter: np.ndarray,
+    pred_sum: np.ndarray,
+    target_sum: np.ndarray,
+) -> tuple[list[float], float]:
+    dices: list[float] = []
+    present_dices: list[float] = []
+    for c in range(len(inter)):
+        denom = pred_sum[c] + target_sum[c]
+        if denom > 0:
+            val = float((2.0 * inter[c]) / denom)
+            dices.append(val)
+            if target_sum[c] > 0:
+                present_dices.append(val)
+        else:
+            dices.append(float("nan"))
+    mean_dice = float(np.mean(present_dices)) if present_dices else 0.0
+    return dices, mean_dice
+
 
 def main() -> None:
     args = parse_args()
@@ -201,6 +248,9 @@ def main() -> None:
             val_steps = 0
             val_inter = np.zeros(args.num_classes, dtype=np.float64)
             val_union = np.zeros(args.num_classes, dtype=np.float64)
+            val_dice_inter = np.zeros(args.num_classes, dtype=np.float64)
+            val_pred_sum = np.zeros(args.num_classes, dtype=np.float64)
+            val_target_sum = np.zeros(args.num_classes, dtype=np.float64)
             with torch.no_grad():
                 for x, y in val_loader:
                     x = x.to(device)
@@ -211,11 +261,14 @@ def main() -> None:
                     val_steps += 1
                     preds = logits.argmax(dim=1).cpu().numpy()
                     compute_iou_stats(preds, y.cpu().numpy(), args.num_classes, 255, val_inter, val_union)
+                    compute_dice_stats(preds, y.cpu().numpy(), args.num_classes, 255, val_dice_inter, val_pred_sum, val_target_sum)
 
             avg_val_loss = val_loss / max(val_steps, 1)
             val_ious, val_miou = summarize_iou(val_inter, val_union)
             val_iou_str = ", ".join(f"c{i}:{v:.3f}" for i, v in enumerate(val_ious) if not np.isnan(v))
-            msg += f" - val_loss: {avg_val_loss:.4f} - val_mIoU: {val_miou:.4f} [{val_iou_str}]"
+            val_dices, val_mean_dice = summarize_dice(val_dice_inter, val_pred_sum, val_target_sum)
+            val_dice_str = ", ".join(f"c{i}:{v:.3f}" for i, v in enumerate(val_dices) if not np.isnan(v))
+            msg += f" - val_loss: {avg_val_loss:.4f} - val_mIoU: {val_miou:.4f} [{val_iou_str}] - val_dice: {val_mean_dice:.4f} [{val_dice_str}]"
             score_for_best = val_miou
 
         print(msg)
